@@ -1,0 +1,145 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Cymbal trigger</title>
+<style>
+:root{--bg:#f3f4f6;--panel:#fff;--ink:#17191f;--brass:#a9791c;--hit:#f2c14e;--line:#c9ccd3}
+@media (prefers-color-scheme:dark){:root{color-scheme:dark;--bg:#14161c;--panel:#1f222b;--ink:#eef0f4;--brass:#e0ad45;--line:#3a3f4d}}
+body{margin:0;padding:14px;background:var(--bg);color:var(--ink);font:16px/1.4 system-ui,sans-serif;max-width:560px;margin-inline:auto}
+h1{font-size:1.5rem;margin:0 0 10px}
+#stage{position:relative;background:#000;border-radius:10px;overflow:hidden;min-height:200px;touch-action:none}
+video{display:block;width:100%}
+#box{position:absolute;border:3px solid var(--hit);box-sizing:border-box;pointer-events:none}
+#box.on{background:rgba(242,193,78,.55)}
+button,.file{display:block;width:100%;box-sizing:border-box;padding:14px;margin-top:10px;border:1px solid var(--line);border-radius:8px;background:var(--panel);color:var(--ink);font:inherit;text-align:center}
+#start{background:var(--brass);color:var(--bg);font-weight:700;border:0}
+label{display:block;margin-top:14px}
+input[type=range]{width:100%;accent-color:var(--brass)}
+#meter{position:relative;height:16px;background:var(--panel);border:1px solid var(--line);border-radius:8px;overflow:hidden}
+#level{height:100%;width:0;background:var(--brass)}
+#mark{position:absolute;top:0;bottom:0;width:3px;background:var(--ink)}
+</style>
+</head>
+<body>
+<h1>Cymbal trigger</h1>
+<div id="stage"><video id="video" playsinline muted></video><div id="box"></div></div>
+<p id="status" role="status">Tap Start camera, then drag a box around the edge of the cymbal.</p>
+<button id="start">Start camera</button>
+<label class="file">Choose audio file<input id="file" type="file" accept="audio/*" hidden></label>
+<button id="test">Test sound</button>
+
+<label for="meter">Movement (hit fires past the line)</label>
+<div id="meter"><div id="level"></div><div id="mark"></div></div>
+<label>Trigger level: <span id="tv"></span><input id="thresh" type="range" min="2" max="60" value="12"></label>
+<label>Wait between hits: <span id="cv"></span> ms<input id="cool" type="range" min="50" max="2000" step="50" value="300"></label>
+
+<script>
+const $ = id => document.getElementById(id);
+const video = $('video'), box = $('box'), status = $('status');
+const W = 80, H = 60;
+const cv = document.createElement('canvas'); cv.width = W; cv.height = H;
+const cx = cv.getContext('2d', {willReadFrequently:true});
+let roi = {x:.25, y:.3, w:.5, h:.3}, prev = null, base = 0, last = 0, audio, buffer, running = false;
+
+function drawBox(){
+  Object.assign(box.style, {left:roi.x*100+'%', top:roi.y*100+'%', width:roi.w*100+'%', height:roi.h*100+'%'});
+}
+function labels(){
+  $('tv').textContent = $('thresh').value;
+  $('cv').textContent = $('cool').value;
+  $('mark').style.left = $('thresh').value + '%';
+}
+$('thresh').oninput = $('cool').oninput = labels;
+drawBox(); labels();
+
+// Drag on the picture to set the watched area
+let anchor = null;
+const point = e => {
+  const r = $('stage').getBoundingClientRect();
+  const clamp = v => Math.min(1, Math.max(0, v));
+  return {x:clamp((e.clientX-r.left)/r.width), y:clamp((e.clientY-r.top)/r.height)};
+};
+$('stage').onpointerdown = e => { anchor = point(e); $('stage').setPointerCapture(e.pointerId); };
+$('stage').onpointermove = e => {
+  if (!anchor) return;
+  const p = point(e);
+  roi = {x:Math.min(p.x,anchor.x), y:Math.min(p.y,anchor.y),
+         w:Math.max(.05,Math.abs(p.x-anchor.x)), h:Math.max(.05,Math.abs(p.y-anchor.y))};
+  prev = null; base = 0; drawBox();
+};
+$('stage').onpointerup = $('stage').onpointercancel = () => anchor = null;
+
+function initAudio(){
+  audio = audio || new AudioContext({latencyHint:'interactive'});
+  audio.resume();
+}
+function play(){
+  initAudio();
+  let src;
+  if (buffer) { src = audio.createBufferSource(); src.buffer = buffer; src.connect(audio.destination); src.start(); }
+  else {
+    src = audio.createOscillator(); src.frequency.value = 880; src.connect(audio.destination);
+    src.start(); src.stop(audio.currentTime + .15);
+  }
+}
+$('test').onclick = play;
+$('file').onchange = async e => {
+  const f = e.target.files[0];
+  if (!f) return;
+  initAudio();
+  try {
+    buffer = await audio.decodeAudioData(await f.arrayBuffer());
+    status.textContent = 'Loaded ' + f.name;
+  } catch {
+    status.textContent = 'Could not read that file. Try an MP3 or WAV.';
+  }
+};
+
+$('start').onclick = async () => {
+  initAudio();
+  if (running) return;
+  try {
+    video.srcObject = await navigator.mediaDevices.getUserMedia({
+      video:{facingMode:'environment', width:{ideal:640}, frameRate:{ideal:60}}
+    });
+    await video.play();
+  } catch (err) {
+    status.textContent = 'Camera did not start. Open this page in Chrome over https and allow camera access. (' + err.name + ')';
+    return;
+  }
+  running = true;
+  $('start').textContent = 'Watching for hits';
+  status.textContent = 'Drag a box around the cymbal edge. Keep the phone still.';
+  navigator.wakeLock?.request('screen').catch(()=>{});
+  video.requestVideoFrameCallback(frame);
+};
+
+function frame(){
+  const vw = video.videoWidth, vh = video.videoHeight;
+  cx.drawImage(video, roi.x*vw, roi.y*vh, roi.w*vw, roi.h*vh, 0, 0, W, H);
+  const d = cx.getImageData(0,0,W,H).data;
+  const gray = new Uint8Array(W*H);
+  let changed = 0;
+  for (let i = 0; i < gray.length; i++) {
+    gray[i] = (d[i*4]*3 + d[i*4+1]*6 + d[i*4+2]) / 10;
+    if (prev && Math.abs(gray[i]-prev[i]) > 22) changed++;
+  }
+  prev = gray;
+  const score = changed / gray.length * 100;
+  // A hit is a sudden jump above the recent wobble, so a ringing cymbal does not retrigger
+  const jump = score - base;
+  base = base*.85 + score*.15;
+  $('level').style.width = Math.min(100, Math.max(0, jump)) + '%';
+  const now = performance.now();
+  if (jump > +$('thresh').value && now - last > +$('cool').value) {
+    last = now; play();
+    box.classList.add('on');
+    setTimeout(() => box.classList.remove('on'), 150);
+  }
+  video.requestVideoFrameCallback(frame);
+}
+</script>
+</body>
+</html>
